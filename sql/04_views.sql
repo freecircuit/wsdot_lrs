@@ -18,7 +18,7 @@ DROP VIEW IF EXISTS analysis.dig_once;
 DROP VIEW IF EXISTS qa.vw_bt_arm_sensitivity;
 DROP VIEW IF EXISTS qa.vw_bt_arm;
 DROP VIEW IF EXISTS qa.bt_pub;
-DROP VIEW IF EXISTS qa.bt_arm_descrepancy;
+DROP VIEW IF EXISTS qa.bt_arm_discrepancy;
 DROP MATERIALIZED VIEW IF EXISTS qa.bt_crab_evw;
 DROP MATERIALIZED VIEW IF EXISTS qa.bt_pub_rd_evw;
 DROP MATERIALIZED VIEW IF EXISTS qa.sr_bridge_tunnel_evw;
@@ -263,7 +263,7 @@ SELECT
         WHEN matched.derived_arm IS NULL THEN 'Matched - no derived ARM'
         WHEN b.lrsarm IS NULL THEN 'Matched - no reported ARM'
         WHEN ABS(matched.derived_arm - b.lrsarm) <= 0.01 THEN 'ARM agreement within 0.01 mi'
-        ELSE 'ARM descrepancy'
+        ELSE 'ARM discrepancy'
     END AS arm_qa_status
 FROM ref.all_bridge_tunnel b
 JOIN qa.sr_bridge_tunnel_evw srqa
@@ -326,7 +326,7 @@ SELECT
         WHEN matched.derived_arm IS NULL THEN 'Matched - no derived ARM'
         WHEN b.lrsarm IS NULL THEN 'Matched - no reported ARM'
         WHEN ABS(matched.derived_arm - b.lrsarm) <= 0.01 THEN 'ARM agreement within 0.01 mi'
-        ELSE 'ARM descrepancy'
+        ELSE 'ARM discrepancy'
     END AS arm_qa_status
 FROM ref.all_bridge_tunnel b
 JOIN qa.bt_pub_rd_evw prqa
@@ -372,7 +372,7 @@ ANALYZE qa.bt_crab_evw;
 -- 03. BRIDGE & TUNNEL QA / SENSITIVITY VIEWS
 -- ============================================================
 
-CREATE VIEW qa.bt_arm_descrepancy AS
+CREATE VIEW qa.bt_arm_discrepancy AS
 SELECT
     br.*,
     srbr.derived_arm,
@@ -421,7 +421,7 @@ SELECT
         WHEN ABS(arm_difference_miles) <= 0.05 THEN '0.01–0.05 mi'
         WHEN ABS(arm_difference_miles) <= 0.10 THEN '0.05–0.10 mi'
         ELSE 'Greater than 0.10 mi'
-    END AS descrepancy_band
+    END AS discrepancy_band
 FROM qa.vw_bt_arm;
 
 
@@ -761,6 +761,7 @@ SELECT *
 FROM analysis.dig_once_lrs
 WHERE review_required;
 
+-- coverage gaps table
 CREATE VIEW qa.dig_once_lrs_coverage_gaps AS
 WITH unmatched AS (
     SELECT DISTINCT
@@ -889,3 +890,97 @@ ORDER BY
     state_route_number_key,
     related_type_key,
     related_qualifier_key;
+
+
+CREATE OR REPLACE VIEW qa.vw_bt_qa_dimensions AS
+
+WITH classified AS (
+    SELECT
+        b.objectid,
+        b.lrsrouteid,
+        b.lrsinventorydirection AS source_direction,
+        b.lrsmilepost AS reported_milepost,
+        b.lrsarm AS reported_arm,
+
+        q.route_identifier,
+        q.inventory_direction AS matched_direction,
+        q.related_route_type,
+        q.related_route_qualifier,
+        q.derived_arm,
+        q.distance_to_route,
+        q.arm_difference_miles,
+        q.arm_difference_feet,
+
+        -- 1. Route association quality
+        CASE
+            WHEN q.route_identifier IS NULL
+                THEN 'No route match'
+
+            WHEN q.distance_to_route <= 50
+                THEN 'Close association'
+
+            WHEN q.distance_to_route <= 500
+                THEN 'Review association'
+
+            ELSE 'Poor association'
+        END AS route_association_status,
+
+        -- 2. Direction consistency
+        CASE
+            WHEN b.lrsinventorydirection IS NULL
+                OR btrim(b.lrsinventorydirection) = ''
+                THEN 'Source direction missing'
+
+            WHEN upper(btrim(b.lrsinventorydirection)) = 'B'
+                THEN 'Bidirectional source'
+
+            WHEN upper(btrim(b.lrsinventorydirection)) = 'I'
+                 AND lower(q.inventory_direction) = 'i'
+                THEN 'Direction agrees'
+
+            WHEN upper(btrim(b.lrsinventorydirection)) = 'D'
+                 AND lower(q.inventory_direction) = 'd'
+                THEN 'Direction agrees'
+
+            WHEN q.inventory_direction IS NULL
+                THEN 'Matched direction missing'
+
+            ELSE 'Direction mismatch'
+        END AS direction_status
+
+    FROM ref.all_bridge_tunnel b
+
+    LEFT JOIN qa.sr_bridge_tunnel_evw q
+        ON b.objectid = q.objectid
+)
+
+SELECT
+    *,
+
+    -- 3. ARM agreement, conditional on association and direction
+    CASE
+        WHEN route_association_status <> 'Close association'
+            THEN 'Not assessed - route association'
+
+        WHEN direction_status IN (
+            'Direction mismatch',
+            'Matched direction missing'
+        )
+            THEN 'Not assessed - direction'
+
+        WHEN reported_arm IS NULL
+            THEN 'Missing reported ARM'
+
+        WHEN derived_arm IS NULL
+            THEN 'Missing derived ARM'
+
+        WHEN ABS(arm_difference_miles) <= 0.01
+            THEN 'ARM agreement'
+
+        WHEN ABS(arm_difference_miles) <= 0.10
+            THEN 'Minor ARM discrepancy'
+
+        ELSE 'Major ARM discrepancy'
+    END AS arm_agreement_status
+
+FROM classified;
